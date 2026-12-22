@@ -212,6 +212,50 @@ async function sendPaymentPrompt(
   });
 }
 
+async function proceedToUpsellOrFulfillment(
+  ctx: StateMachineContext,
+  conversation: Conversation,
+  customer: Customer,
+  cart: CartItem[]
+): Promise<Conversation> {
+  const upsellItem = await ctx.menuRepository.getUpsellItem(ctx.business.id);
+  const hasUpsellAlready =
+    upsellItem !== null &&
+    cart.some((item) => item.menuItemId === upsellItem.id);
+
+  if (upsellItem && !hasUpsellAlready) {
+    const updated = await ctx.sessionStore.updateConversation(conversation.id, {
+      draft_cart: cartItemsToDraftCart(cart),
+      state: "UPSELL_OFFERED",
+    });
+
+    const cartSummary = cart
+      .map((item) => `${item.quantity} × ${item.name}`)
+      .join(", ");
+    const upsellPrice = formatCents(
+      upsellItem.price_cents,
+      ctx.business.currency
+    );
+
+    await ctx.adapter.sendButtons(updated.id, ctx.inbound.customerPhone, {
+      body: `Got it: ${cartSummary}.\nAdd ${upsellItem.name} for ${upsellPrice}?`,
+      buttons: [
+        { id: "btn_upsell_yes", title: "Yes, add it" },
+        { id: "btn_upsell_no", title: "No thanks" },
+      ],
+    });
+
+    return updated;
+  }
+
+  const updated = await ctx.sessionStore.updateConversation(conversation.id, {
+    draft_cart: cartItemsToDraftCart(cart),
+    state: "AWAITING_FULFILLMENT",
+  });
+  await sendFulfillmentPrompt({ ...ctx, conversation: updated, customer });
+  return updated;
+}
+
 export async function handleInboundMessage(
   ctx: StateMachineContext
 ): Promise<StateMachineResult> {
@@ -276,11 +320,68 @@ export async function handleInboundMessage(
     return { conversation, customer, handoffSilenced: false };
   }
 
-  if (interactiveId === "btn_view_menu") {
+  if (interactiveId === "btn_view_menu" || interactiveId === "btn_add_more") {
     conversation = await ctx.sessionStore.updateConversation(conversation.id, {
       state: "BROWSING_MENU",
     });
     await sendCategoryList({ ...ctx, conversation, customer });
+    return { conversation, customer, handoffSilenced: false };
+  }
+
+  if (interactiveId && interactiveId.startsWith("item_")) {
+    const menuItemId = interactiveId.slice("item_".length);
+    const menuItem = await ctx.menuRepository.getItemById(menuItemId);
+
+    if (!menuItem || !menuItem.is_available) {
+      await ctx.adapter.sendText(
+        conversation.id,
+        ctx.inbound.customerPhone,
+        "Sorry, that item is currently unavailable. Please pick another item from the menu."
+      );
+      await sendCategoryList({ ...ctx, conversation, customer });
+      return { conversation, customer, handoffSilenced: false };
+    }
+
+    cart = addItemToCart(cart, menuItem, 1);
+    conversation = await ctx.sessionStore.updateConversation(conversation.id, {
+      draft_cart: cartItemsToDraftCart(cart),
+      state: "CART_REVIEW",
+    });
+
+    const totalQty = cart.reduce((sum, item) => sum + item.quantity, 0);
+    const priceLabel = formatCents(
+      menuItem.price_cents,
+      ctx.business.currency
+    );
+
+    await ctx.adapter.sendButtons(conversation.id, ctx.inbound.customerPhone, {
+      body: `Added 1 × ${menuItem.name} (${priceLabel}). Your cart has ${totalQty} ${totalQty === 1 ? "item" : "items"}.`,
+      buttons: [
+        { id: "btn_checkout", title: "Checkout" },
+        { id: "btn_view_menu", title: "Add more items" },
+      ],
+    });
+
+    return { conversation, customer, handoffSilenced: false };
+  }
+
+  if (interactiveId === "btn_checkout") {
+    if (cart.length === 0) {
+      await ctx.adapter.sendText(
+        conversation.id,
+        ctx.inbound.customerPhone,
+        "Your cart is empty. Let's pick something from the menu first!"
+      );
+      await sendCategoryList({ ...ctx, conversation, customer });
+      return { conversation, customer, handoffSilenced: false };
+    }
+
+    conversation = await proceedToUpsellOrFulfillment(
+      ctx,
+      conversation,
+      customer,
+      cart
+    );
     return { conversation, customer, handoffSilenced: false };
   }
 
@@ -353,43 +454,12 @@ export async function handleInboundMessage(
       return { conversation, customer, handoffSilenced: false };
     }
 
-    const upsellItem = await ctx.menuRepository.getUpsellItem(ctx.business.id);
-    const hasUpsellAlready =
-      upsellItem !== null &&
-      cart.some((item) => item.menuItemId === upsellItem.id);
-
-    if (upsellItem && !hasUpsellAlready) {
-      conversation = await ctx.sessionStore.updateConversation(conversation.id, {
-        draft_cart: cartItemsToDraftCart(cart),
-        state: "UPSELL_OFFERED",
-      });
-
-      const cartSummary = cart
-        .map((item) => `${item.quantity} × ${item.name}`)
-        .join(", ");
-      const upsellPrice = formatCents(
-        upsellItem.price_cents,
-        ctx.business.currency
-      );
-
-      await ctx.adapter.sendButtons(
-        conversation.id,
-        ctx.inbound.customerPhone,
-        {
-          body: `Got it: ${cartSummary}.\nAdd ${upsellItem.name} for ${upsellPrice}?`,
-          buttons: [
-            { id: "btn_upsell_yes", title: "Yes, add it" },
-            { id: "btn_upsell_no", title: "No thanks" },
-          ],
-        }
-      );
-    } else {
-      conversation = await ctx.sessionStore.updateConversation(conversation.id, {
-        draft_cart: cartItemsToDraftCart(cart),
-        state: "AWAITING_FULFILLMENT",
-      });
-      await sendFulfillmentPrompt({ ...ctx, conversation, customer });
-    }
+    conversation = await proceedToUpsellOrFulfillment(
+      ctx,
+      conversation,
+      customer,
+      cart
+    );
 
     return { conversation, customer, handoffSilenced: false };
   }
@@ -519,7 +589,7 @@ export async function handleInboundMessage(
         await ctx.adapter.sendText(
           conversation.id,
           ctx.inbound.customerPhone,
-          `Order #${createdOrder.order.order_number} (${formattedTotal}) is awaiting card payment. Online card checkout is not configured yet.`
+          `Order #${createdOrder.order.order_number} (${formattedTotal}) is awaiting card payment. Paystack is not configured yet—please try Cash on delivery instead.`
         );
       }
     }

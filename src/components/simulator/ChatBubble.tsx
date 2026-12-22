@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { List, Minus, Plus, ShoppingCart } from "lucide-react";
 import type { Message } from "@/lib/db/types";
 import { formatCents } from "@/lib/utils/currency";
@@ -28,6 +28,35 @@ function formatMessageTime(iso: string): string {
     return "";
   }
   return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+const HTTPS_URL_PATTERN = /(https:\/\/[^\s]+)/g;
+
+function renderTextWithHttpsLinks(text: string) {
+  const segments = text.split(HTTPS_URL_PATTERN);
+  return segments.map((segment, index) => {
+    if (!segment.startsWith("https://")) {
+      return <Fragment key={index}>{segment}</Fragment>;
+    }
+
+    const match = segment.match(/^(https:\/\/[^\s]+?)([.,!?;:)\]]*)$/);
+    const url = match ? match[1] : segment;
+    const trailing = match ? match[2] : "";
+
+    return (
+      <Fragment key={index}>
+        <a
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="break-all font-medium text-emerald-300 underline decoration-emerald-400/60 underline-offset-2 transition hover:text-emerald-200"
+        >
+          {url}
+        </a>
+        {trailing}
+      </Fragment>
+    );
+  });
 }
 
 export function ChatBubble({
@@ -183,7 +212,7 @@ export function ChatBubble({
           </div>
         ) : (
           <p className="whitespace-pre-wrap break-words leading-relaxed">
-            {message.body ?? ""}
+            {renderTextWithHttpsLinks(message.body ?? "")}
           </p>
         )}
 

@@ -90,15 +90,22 @@ export interface OrderRepository {
     items: NewOrderItemRecord[]
   ): Promise<OrderWithItems>;
   findLatestActiveOrder(customerId: string): Promise<Order | null>;
+  attachPaymentReference?(orderId: string, reference: string): Promise<void>;
 }
 
 export interface KitchenOrderRepository extends OrderRepository {
   listKitchenOrders(filter?: { status?: OrderStatus }): Promise<KitchenOrder[]>;
   findKitchenOrderById(orderId: string): Promise<KitchenOrder | null>;
+  getOrderById(orderId: string): Promise<KitchenOrder | null>;
+  getOrderByPaymentReference(reference: string): Promise<KitchenOrder | null>;
   updateOrderStatusRecord(
     orderId: string,
     patch: { status: OrderStatus; eta_minutes?: number | null }
   ): Promise<KitchenOrder>;
+  attachPaymentReference(orderId: string, reference: string): Promise<void>;
+  markOrderPaid(orderId: string): Promise<KitchenOrder>;
+  hasProcessedEvent(eventId: string): Promise<boolean>;
+  recordProcessedEvent(eventId: string, source: string): Promise<void>;
 }
 
 const ACTIVE_ORDER_STATUSES: OrderStatus[] = [
@@ -257,6 +264,33 @@ export function createSupabaseOrderRepository(): KitchenOrderRepository {
       return mapSupabaseKitchenOrder(data as SupabaseKitchenOrderRow);
     },
 
+    async getOrderById(orderId: string): Promise<KitchenOrder | null> {
+      return this.findKitchenOrderById(orderId);
+    },
+
+    async getOrderByPaymentReference(
+      reference: string
+    ): Promise<KitchenOrder | null> {
+      const supabase = getSupabaseServerClient();
+      const { data, error } = await supabase
+        .from("orders")
+        .select("*, order_items(*), customers(id, phone_number, name)")
+        .eq("stripe_session_id", reference)
+        .maybeSingle();
+
+      if (error) {
+        throw new Error(
+          `Failed to fetch order by payment reference: ${error.message}`
+        );
+      }
+
+      if (!data) {
+        return null;
+      }
+
+      return mapSupabaseKitchenOrder(data as SupabaseKitchenOrderRow);
+    },
+
     async updateOrderStatusRecord(
       orderId: string,
       patch: { status: OrderStatus; eta_minutes?: number | null }
@@ -276,6 +310,94 @@ export function createSupabaseOrderRepository(): KitchenOrderRepository {
       }
 
       return mapSupabaseKitchenOrder(data as SupabaseKitchenOrderRow);
+    },
+
+    async attachPaymentReference(
+      orderId: string,
+      reference: string
+    ): Promise<void> {
+      const supabase = getSupabaseServerClient();
+      const { error } = await supabase
+        .from("orders")
+        .update({ stripe_session_id: reference })
+        .eq("id", orderId);
+
+      if (error) {
+        throw new Error(
+          `Failed to attach payment reference to order: ${error.message}`
+        );
+      }
+    },
+
+    async markOrderPaid(orderId: string): Promise<KitchenOrder> {
+      const existing = await this.findKitchenOrderById(orderId);
+      if (!existing) {
+        throw new OrderNotFoundError(orderId);
+      }
+
+      if (
+        existing.status !== "AWAITING_PAYMENT" ||
+        existing.payment_status !== "PENDING"
+      ) {
+        return existing;
+      }
+
+      const supabase = getSupabaseServerClient();
+      const { data, error } = await supabase
+        .from("orders")
+        .update({ payment_status: "PAID", status: "NEW" })
+        .eq("id", orderId)
+        .eq("status", "AWAITING_PAYMENT")
+        .eq("payment_status", "PENDING")
+        .select("*, order_items(*), customers(id, phone_number, name)")
+        .maybeSingle();
+
+      if (error) {
+        throw new Error(`Failed to mark order paid: ${error.message}`);
+      }
+
+      if (!data) {
+        const refreshed = await this.findKitchenOrderById(orderId);
+        if (!refreshed) {
+          throw new OrderNotFoundError(orderId);
+        }
+        return refreshed;
+      }
+
+      return mapSupabaseKitchenOrder(data as SupabaseKitchenOrderRow);
+    },
+
+    async hasProcessedEvent(eventId: string): Promise<boolean> {
+      const supabase = getSupabaseServerClient();
+      const { data, error } = await supabase
+        .from("processed_events")
+        .select("event_id")
+        .eq("event_id", eventId)
+        .maybeSingle();
+
+      if (error) {
+        throw new Error(
+          `Failed to check processed event "${eventId}": ${error.message}`
+        );
+      }
+
+      return Boolean(data);
+    },
+
+    async recordProcessedEvent(eventId: string, source: string): Promise<void> {
+      const supabase = getSupabaseServerClient();
+      const { error } = await supabase
+        .from("processed_events")
+        .upsert(
+          { event_id: eventId, source },
+          { onConflict: "event_id", ignoreDuplicates: true }
+        );
+
+      if (error) {
+        throw new Error(
+          `Failed to record processed event "${eventId}": ${error.message}`
+        );
+      }
     },
   };
 }

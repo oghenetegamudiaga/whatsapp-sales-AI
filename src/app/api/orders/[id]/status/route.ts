@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { SimulatorAdapter } from "@/lib/channels/simulatorAdapter";
+import { getChannelAdapter } from "@/lib/channels/factory";
 import { notifyCustomerOrderStatus } from "@/lib/services/notificationService";
 import {
   InvalidOrderTransitionError,
@@ -8,6 +8,7 @@ import {
   updateOrderStatus,
 } from "@/lib/services/orderService";
 import { getSimulatorRuntime } from "@/lib/simulator/runtime";
+import { requireStaffSession } from "@/lib/utils/staffAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -26,6 +27,10 @@ export async function PATCH(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  if (!requireStaffSession(request).authorized) {
+    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  }
+
   const { id } = await context.params;
   if (!id || id.trim().length === 0) {
     return NextResponse.json(
@@ -75,8 +80,8 @@ export async function PATCH(
         updatedOrder.customer_id
       );
 
-    if (conversation && conversation.channel === "simulator") {
-      const adapter = new SimulatorAdapter({
+    if (conversation) {
+      const adapter = getChannelAdapter(conversation.channel, {
         repository: runtime.messageStore,
       });
       notified = await notifyCustomerOrderStatus(

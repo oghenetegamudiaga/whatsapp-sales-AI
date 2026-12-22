@@ -2,9 +2,11 @@
 
 import { useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   Database,
+  LogOut,
   MessageSquare,
   Volume2,
   VolumeX,
@@ -12,8 +14,21 @@ import {
 import { KitchenBoard } from "@/components/kds/KitchenBoard";
 
 export default function KitchenPage() {
+  const router = useRouter();
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [mode, setMode] = useState<"supabase" | "memory" | null>(null);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
+
+  async function handleLogout() {
+    setIsLoggingOut(true);
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+      router.push("/login");
+      router.refresh();
+    } finally {
+      setIsLoggingOut(false);
+    }
+  }
 
   return (
     <div className="min-h-screen bg-[#0B0F14] text-slate-100">
@@ -74,6 +89,16 @@ export default function KitchenPage() {
               <MessageSquare className="h-3.5 w-3.5 text-emerald-400" />
               <span>Simulator</span>
             </Link>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              disabled={isLoggingOut}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-[#141A23] px-2.5 py-1.5 text-xs font-medium text-slate-400 transition hover:border-slate-700 hover:text-slate-200 disabled:opacity-50"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Log out</span>
+            </button>
           </div>
         </div>
       </header>

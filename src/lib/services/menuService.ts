@@ -11,6 +11,42 @@ function assertServerContext(): void {
 
 assertServerContext();
 
+export interface FullMenuCatalog {
+  business: Business;
+  categories: MenuCategory[];
+  items: MenuItem[];
+}
+
+export interface CreateMenuItemInput {
+  category_id: string;
+  name: string;
+  description: string;
+  price_cents: number;
+  image_url?: string | null;
+  is_available?: boolean;
+  is_upsell_item?: boolean;
+}
+
+export type UpdateMenuItemPatch = Partial<
+  Pick<
+    MenuItem,
+    | "category_id"
+    | "name"
+    | "description"
+    | "price_cents"
+    | "image_url"
+    | "is_available"
+    | "is_upsell_item"
+  >
+>;
+
+export class MenuItemNotFoundError extends Error {
+  constructor(itemId: string) {
+    super(`Menu item "${itemId}" was not found.`);
+    this.name = "MenuItemNotFoundError";
+  }
+}
+
 export interface MenuRepository {
   getBusinessConfig(businessId?: string): Promise<Business>;
   getCategories(businessId: string): Promise<MenuCategory[]>;
@@ -18,9 +54,18 @@ export interface MenuRepository {
   getItemById(itemId: string): Promise<MenuItem | null>;
   getUpsellItem(businessId: string): Promise<MenuItem | null>;
   getAllAvailableItems(businessId: string): Promise<MenuItem[]>;
+  listAllMenuWithCategories?(): Promise<FullMenuCatalog>;
+  createMenuItem?(input: CreateMenuItemInput): Promise<MenuItem>;
+  updateMenuItem?(id: string, patch: UpdateMenuItemPatch): Promise<MenuItem>;
 }
 
-export function createSupabaseMenuRepository(): MenuRepository {
+export interface AdminMenuRepository extends MenuRepository {
+  listAllMenuWithCategories(): Promise<FullMenuCatalog>;
+  createMenuItem(input: CreateMenuItemInput): Promise<MenuItem>;
+  updateMenuItem(id: string, patch: UpdateMenuItemPatch): Promise<MenuItem>;
+}
+
+export function createSupabaseMenuRepository(): AdminMenuRepository {
   assertServerContext();
 
   return {
@@ -131,6 +176,123 @@ export function createSupabaseMenuRepository(): MenuRepository {
       }
 
       return (data ?? []) as MenuItem[];
+    },
+
+    async listAllMenuWithCategories(): Promise<FullMenuCatalog> {
+      const business = await this.getBusinessConfig();
+      const supabase = getSupabaseServerClient();
+
+      const { data: catData, error: catError } = await supabase
+        .from("menu_categories")
+        .select("*")
+        .eq("business_id", business.id)
+        .order("sort_order", { ascending: true });
+
+      if (catError) {
+        throw new Error(`Failed to list menu categories: ${catError.message}`);
+      }
+
+      const categories = (catData ?? []) as MenuCategory[];
+      if (categories.length === 0) {
+        return { business, categories: [], items: [] };
+      }
+
+      const categoryIds = categories.map((cat) => cat.id);
+      const { data: itemData, error: itemError } = await supabase
+        .from("menu_items")
+        .select("*")
+        .in("category_id", categoryIds)
+        .order("name", { ascending: true });
+
+      if (itemError) {
+        throw new Error(`Failed to list menu items: ${itemError.message}`);
+      }
+
+      return {
+        business,
+        categories,
+        items: (itemData ?? []) as MenuItem[],
+      };
+    },
+
+    async createMenuItem(input: CreateMenuItemInput): Promise<MenuItem> {
+      const supabase = getSupabaseServerClient();
+
+      if (input.is_upsell_item) {
+        const business = await this.getBusinessConfig();
+        const categories = await this.getCategories(business.id);
+        const categoryIds = categories.map((cat) => cat.id);
+        if (categoryIds.length > 0) {
+          await supabase
+            .from("menu_items")
+            .update({ is_upsell_item: false })
+            .in("category_id", categoryIds)
+            .eq("is_upsell_item", true);
+        }
+      }
+
+      const { data, error } = await supabase
+        .from("menu_items")
+        .insert({
+          category_id: input.category_id,
+          name: input.name,
+          description: input.description,
+          price_cents: input.price_cents,
+          image_url: input.image_url ?? null,
+          is_available: input.is_available ?? true,
+          is_upsell_item: input.is_upsell_item ?? false,
+        })
+        .select("*")
+        .single();
+
+      if (error || !data) {
+        throw new Error(
+          `Failed to create menu item: ${error?.message ?? "No row returned"}`
+        );
+      }
+
+      return data as MenuItem;
+    },
+
+    async updateMenuItem(
+      id: string,
+      patch: UpdateMenuItemPatch
+    ): Promise<MenuItem> {
+      const existing = await this.getItemById(id);
+      if (!existing) {
+        throw new MenuItemNotFoundError(id);
+      }
+
+      const supabase = getSupabaseServerClient();
+
+      if (patch.is_upsell_item === true) {
+        const business = await this.getBusinessConfig();
+        const categories = await this.getCategories(business.id);
+        const categoryIds = categories.map((cat) => cat.id);
+        if (categoryIds.length > 0) {
+          await supabase
+            .from("menu_items")
+            .update({ is_upsell_item: false })
+            .in("category_id", categoryIds)
+            .neq("id", id)
+            .eq("is_upsell_item", true);
+        }
+      }
+
+      const { data, error } = await supabase
+        .from("menu_items")
+        .update(patch)
+        .eq("id", id)
+        .select("*")
+        .single();
+
+      if (error || !data) {
+        throw new Error(
+          `Failed to update menu item: ${error?.message ?? "No row returned"}`
+        );
+      }
+
+      return data as MenuItem;
     },
   };
 }

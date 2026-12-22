@@ -3,9 +3,11 @@ import { createAIFreeTextHandler } from "@/lib/ai/agent";
 import { createGeminiClient } from "@/lib/ai/client";
 import { getSupabaseServerClient } from "@/lib/db/supabase-server";
 import type {
+  ChannelType,
   Conversation,
   Customer,
   FulfillmentType,
+  MenuItem,
   Message,
   Order,
   OrderItem,
@@ -14,11 +16,15 @@ import type {
 import { getIntegrationStatus } from "@/lib/env.server";
 import type {
   ConversationSessionStore,
+  CreatePaymentLinkHook,
   FreeTextHandler,
 } from "@/lib/orchestrator/stateMachine";
 import {
   createSupabaseMenuRepository,
-  type MenuRepository,
+  MenuItemNotFoundError,
+  type AdminMenuRepository,
+  type CreateMenuItemInput,
+  type UpdateMenuItemPatch,
 } from "@/lib/services/menuService";
 import {
   createSupabaseMessageRepository,
@@ -33,6 +39,7 @@ import {
   type NewOrderRecord,
   type OrderWithItems,
 } from "@/lib/services/orderService";
+import { initializePaystackTransaction } from "@/lib/services/paymentService";
 import {
   PATTY_LANE_BUSINESS,
   PATTY_LANE_CATEGORIES,
@@ -64,10 +71,16 @@ export interface SimulatorSession {
   conversation: Conversation;
 }
 
+export interface GetOrCreateSessionOptions {
+  channel?: ChannelType;
+  customerName?: string | null;
+}
+
 export interface SimulatorConversationStore extends ConversationSessionStore {
   getOrCreateSession(
     businessId: string,
-    phone: string
+    phone: string,
+    options?: GetOrCreateSessionOptions
   ): Promise<SimulatorSession>;
   getConversationById(conversationId: string): Promise<Conversation | null>;
   findLatestConversationByCustomerId(
@@ -83,14 +96,16 @@ export interface SimulatorMessageStore extends MessageRepository {
 
 export interface SimulatorRuntime {
   mode: "supabase" | "memory";
-  menuRepo: MenuRepository;
+  menuRepo: AdminMenuRepository;
   orderRepo: KitchenOrderRepository;
   conversationStore: SimulatorConversationStore;
   messageStore: SimulatorMessageStore;
   getFreeTextHandler(): FreeTextHandler | undefined;
+  getPaymentLinkCreator(): CreatePaymentLinkHook | undefined;
 }
 
 interface InMemoryState {
+  menuItems: MenuItem[];
   customersByKey: Map<string, Customer>;
   customersById: Map<string, Customer>;
   conversationsByCustomerId: Map<string, Conversation>;
@@ -98,6 +113,7 @@ interface InMemoryState {
   pendingFulfillments: Map<string, FulfillmentType>;
   messagesByConversationId: Map<string, Message[]>;
   orders: OrderWithItems[];
+  processedEvents: Set<string>;
 }
 
 const globalForSimulator = globalThis as typeof globalThis & {
@@ -108,6 +124,7 @@ const globalForSimulator = globalThis as typeof globalThis & {
 function getInMemoryState(): InMemoryState {
   if (!globalForSimulator.__pattyLaneSimulatorState) {
     globalForSimulator.__pattyLaneSimulatorState = {
+      menuItems: PATTY_LANE_ITEMS.map((item) => ({ ...item })),
       customersByKey: new Map(),
       customersById: new Map(),
       conversationsByCustomerId: new Map(),
@@ -115,6 +132,7 @@ function getInMemoryState(): InMemoryState {
       pendingFulfillments: new Map(),
       messagesByConversationId: new Map(),
       orders: [],
+      processedEvents: new Set(),
     };
   }
   return globalForSimulator.__pattyLaneSimulatorState;
@@ -128,7 +146,7 @@ export function resetInMemorySimulatorStore(): void {
 function createInMemoryRuntime(): SimulatorRuntime {
   const state = getInMemoryState();
 
-  const menuRepo: MenuRepository = {
+  const menuRepo: AdminMenuRepository = {
     async getBusinessConfig() {
       return { ...PATTY_LANE_BUSINESS };
     },
@@ -138,12 +156,13 @@ function createInMemoryRuntime(): SimulatorRuntime {
       ).sort((a, b) => a.sort_order - b.sort_order);
     },
     async getItemsByCategory(categoryId) {
-      return PATTY_LANE_ITEMS.filter(
-        (item) => item.category_id === categoryId && item.is_available
-      );
+      return state.menuItems
+        .filter((item) => item.category_id === categoryId && item.is_available)
+        .map((item) => ({ ...item }));
     },
     async getItemById(itemId) {
-      return PATTY_LANE_ITEMS.find((item) => item.id === itemId) ?? null;
+      const found = state.menuItems.find((item) => item.id === itemId);
+      return found ? { ...found } : null;
     },
     async getUpsellItem(businessId) {
       const categoryIds = new Set(
@@ -151,14 +170,13 @@ function createInMemoryRuntime(): SimulatorRuntime {
           (cat) => cat.business_id === businessId && cat.is_active
         ).map((cat) => cat.id)
       );
-      return (
-        PATTY_LANE_ITEMS.find(
-          (item) =>
-            categoryIds.has(item.category_id) &&
-            item.is_available &&
-            item.is_upsell_item
-        ) ?? null
+      const found = state.menuItems.find(
+        (item) =>
+          categoryIds.has(item.category_id) &&
+          item.is_available &&
+          item.is_upsell_item
       );
+      return found ? { ...found } : null;
     },
     async getAllAvailableItems(businessId) {
       const categoryIds = new Set(
@@ -166,9 +184,60 @@ function createInMemoryRuntime(): SimulatorRuntime {
           (cat) => cat.business_id === businessId && cat.is_active
         ).map((cat) => cat.id)
       );
-      return PATTY_LANE_ITEMS.filter(
-        (item) => categoryIds.has(item.category_id) && item.is_available
-      );
+      return state.menuItems
+        .filter((item) => categoryIds.has(item.category_id) && item.is_available)
+        .map((item) => ({ ...item }));
+    },
+    async listAllMenuWithCategories() {
+      return {
+        business: { ...PATTY_LANE_BUSINESS },
+        categories: [...PATTY_LANE_CATEGORIES].sort(
+          (a, b) => a.sort_order - b.sort_order
+        ),
+        items: state.menuItems.map((item) => ({ ...item })),
+      };
+    },
+    async createMenuItem(input: CreateMenuItemInput): Promise<MenuItem> {
+      if (input.is_upsell_item) {
+        for (const existing of state.menuItems) {
+          existing.is_upsell_item = false;
+        }
+      }
+      const created: MenuItem = {
+        id: crypto.randomUUID(),
+        category_id: input.category_id,
+        name: input.name,
+        description: input.description,
+        price_cents: input.price_cents,
+        image_url: input.image_url ?? null,
+        meta_retailer_id: null,
+        is_available: input.is_available ?? true,
+        is_upsell_item: input.is_upsell_item ?? false,
+      };
+      state.menuItems.push(created);
+      return { ...created };
+    },
+    async updateMenuItem(
+      id: string,
+      patch: UpdateMenuItemPatch
+    ): Promise<MenuItem> {
+      const index = state.menuItems.findIndex((item) => item.id === id);
+      if (index === -1) {
+        throw new MenuItemNotFoundError(id);
+      }
+      if (patch.is_upsell_item === true) {
+        for (const existing of state.menuItems) {
+          if (existing.id !== id) {
+            existing.is_upsell_item = false;
+          }
+        }
+      }
+      const updated: MenuItem = {
+        ...state.menuItems[index],
+        ...patch,
+      };
+      state.menuItems[index] = updated;
+      return { ...updated };
     },
   };
 
@@ -253,6 +322,19 @@ function createInMemoryRuntime(): SimulatorRuntime {
       return found ? toKitchenOrder(found) : null;
     },
 
+    async getOrderById(orderId: string): Promise<KitchenOrder | null> {
+      return this.findKitchenOrderById(orderId);
+    },
+
+    async getOrderByPaymentReference(
+      reference: string
+    ): Promise<KitchenOrder | null> {
+      const found = state.orders.find(
+        (entry) => entry.order.stripe_session_id === reference
+      );
+      return found ? toKitchenOrder(found) : null;
+    },
+
     async updateOrderStatusRecord(
       orderId: string,
       patch: { status: OrderStatus; eta_minutes?: number | null }
@@ -272,13 +354,57 @@ function createInMemoryRuntime(): SimulatorRuntime {
       };
       return toKitchenOrder(found);
     },
+
+    async attachPaymentReference(
+      orderId: string,
+      reference: string
+    ): Promise<void> {
+      const found = state.orders.find((entry) => entry.order.id === orderId);
+      if (!found) {
+        throw new Error(`Order "${orderId}" not found.`);
+      }
+      found.order = {
+        ...found.order,
+        stripe_session_id: reference,
+        updated_at: new Date().toISOString(),
+      };
+    },
+
+    async markOrderPaid(orderId: string): Promise<KitchenOrder> {
+      const found = state.orders.find((entry) => entry.order.id === orderId);
+      if (!found) {
+        throw new Error(`Order "${orderId}" not found.`);
+      }
+      if (
+        found.order.status === "AWAITING_PAYMENT" &&
+        found.order.payment_status === "PENDING"
+      ) {
+        found.order = {
+          ...found.order,
+          payment_status: "PAID",
+          status: "NEW",
+          updated_at: new Date().toISOString(),
+        };
+      }
+      return toKitchenOrder(found);
+    },
+
+    async hasProcessedEvent(eventId: string): Promise<boolean> {
+      return state.processedEvents.has(eventId);
+    },
+
+    async recordProcessedEvent(eventId: string): Promise<void> {
+      state.processedEvents.add(eventId);
+    },
   };
 
   const conversationStore: SimulatorConversationStore = {
     async getOrCreateSession(
       businessId: string,
-      phone: string
+      phone: string,
+      options: GetOrCreateSessionOptions = {}
     ): Promise<SimulatorSession> {
+      const channel: ChannelType = options.channel ?? "simulator";
       const key = `${businessId}::${phone}`;
       let customer = state.customersByKey.get(key);
       if (!customer) {
@@ -286,26 +412,33 @@ function createInMemoryRuntime(): SimulatorRuntime {
           id: crypto.randomUUID(),
           business_id: businessId,
           phone_number: phone,
-          name: "Simulator Customer",
+          name:
+            options.customerName ??
+            (channel === "simulator" ? "Simulator Customer" : null),
           last_address: null,
           created_at: new Date().toISOString(),
         };
         state.customersByKey.set(key, customer);
         state.customersById.set(customer.id, customer);
+      } else if (options.customerName && !customer.name) {
+        customer = { ...customer, name: options.customerName };
+        state.customersByKey.set(key, customer);
+        state.customersById.set(customer.id, customer);
       }
 
-      let conversation = state.conversationsByCustomerId.get(customer.id);
+      const convKey = `${customer.id}::${channel}`;
+      let conversation = state.conversationsByCustomerId.get(convKey);
       if (!conversation) {
         conversation = {
           id: crypto.randomUUID(),
           customer_id: customer.id,
-          channel: "simulator",
+          channel,
           state: "IDLE",
           draft_cart: [],
           handoff_active: false,
           updated_at: new Date().toISOString(),
         };
-        state.conversationsByCustomerId.set(customer.id, conversation);
+        state.conversationsByCustomerId.set(convKey, conversation);
         state.conversationsById.set(conversation.id, conversation);
       }
 
@@ -321,7 +454,16 @@ function createInMemoryRuntime(): SimulatorRuntime {
     async findLatestConversationByCustomerId(
       customerId: string
     ): Promise<Conversation | null> {
-      return state.conversationsByCustomerId.get(customerId) ?? null;
+      let latest: Conversation | null = null;
+      for (const conv of state.conversationsById.values()) {
+        if (conv.customer_id !== customerId) {
+          continue;
+        }
+        if (!latest || conv.updated_at >= latest.updated_at) {
+          latest = conv;
+        }
+      }
+      return latest;
     },
 
     async updateConversation(conversationId, patch) {
@@ -335,7 +477,10 @@ function createInMemoryRuntime(): SimulatorRuntime {
         updated_at: new Date().toISOString(),
       };
       state.conversationsById.set(conversationId, updated);
-      state.conversationsByCustomerId.set(updated.customer_id, updated);
+      state.conversationsByCustomerId.set(
+        `${updated.customer_id}::${updated.channel}`,
+        updated
+      );
       return updated;
     },
 
@@ -425,6 +570,7 @@ function createInMemoryRuntime(): SimulatorRuntime {
     conversationStore,
     messageStore,
     getFreeTextHandler: () => buildFreeTextHandler(messageStore),
+    getPaymentLinkCreator: () => buildPaymentLinkCreator(orderRepo),
   };
 }
 
@@ -442,8 +588,10 @@ function createSupabaseRuntime(): SimulatorRuntime {
   const conversationStore: SimulatorConversationStore = {
     async getOrCreateSession(
       businessId: string,
-      phone: string
+      phone: string,
+      options: GetOrCreateSessionOptions = {}
     ): Promise<SimulatorSession> {
+      const channel: ChannelType = options.channel ?? "simulator";
       const supabase = getSupabaseServerClient();
 
       const { data: customerData, error: customerError } = await supabase
@@ -452,7 +600,11 @@ function createSupabaseRuntime(): SimulatorRuntime {
           {
             business_id: businessId,
             phone_number: phone,
-            name: "Simulator Customer",
+            ...(options.customerName
+              ? { name: options.customerName }
+              : channel === "simulator"
+                ? { name: "Simulator Customer" }
+                : {}),
           },
           { onConflict: "business_id,phone_number" }
         )
@@ -461,7 +613,7 @@ function createSupabaseRuntime(): SimulatorRuntime {
 
       if (customerError || !customerData) {
         throw new Error(
-          `Failed to upsert simulator customer: ${customerError?.message ?? "No row returned"}`
+          `Failed to upsert customer: ${customerError?.message ?? "No row returned"}`
         );
       }
 
@@ -471,14 +623,14 @@ function createSupabaseRuntime(): SimulatorRuntime {
         .from("conversations")
         .select("*")
         .eq("customer_id", customer.id)
-        .eq("channel", "simulator")
+        .eq("channel", channel)
         .order("updated_at", { ascending: false })
         .limit(1)
         .maybeSingle();
 
       if (findConvError) {
         throw new Error(
-          `Failed to load simulator conversation: ${findConvError.message}`
+          `Failed to load ${channel} conversation: ${findConvError.message}`
         );
       }
 
@@ -490,7 +642,7 @@ function createSupabaseRuntime(): SimulatorRuntime {
         .from("conversations")
         .insert({
           customer_id: customer.id,
-          channel: "simulator",
+          channel,
           state: "IDLE",
           draft_cart: [],
           handoff_active: false,
@@ -500,7 +652,7 @@ function createSupabaseRuntime(): SimulatorRuntime {
 
       if (createConvError || !newConv) {
         throw new Error(
-          `Failed to create simulator conversation: ${createConvError?.message ?? "No row returned"}`
+          `Failed to create ${channel} conversation: ${createConvError?.message ?? "No row returned"}`
         );
       }
 
@@ -632,6 +784,27 @@ function createSupabaseRuntime(): SimulatorRuntime {
     conversationStore,
     messageStore,
     getFreeTextHandler: () => buildFreeTextHandler(messageStore),
+    getPaymentLinkCreator: () => buildPaymentLinkCreator(orderRepo),
+  };
+}
+
+function buildPaymentLinkCreator(
+  orderRepo: KitchenOrderRepository
+): CreatePaymentLinkHook | undefined {
+  if (!getIntegrationStatus().paystack) {
+    return undefined;
+  }
+
+  return async (order) => {
+    const kitchenOrder = await orderRepo.findKitchenOrderById(order.id);
+    if (!kitchenOrder) {
+      return null;
+    }
+
+    const { reference, authorizationUrl } =
+      await initializePaystackTransaction(kitchenOrder);
+    await orderRepo.attachPaymentReference(order.id, reference);
+    return authorizationUrl;
   };
 }
 

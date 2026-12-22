@@ -82,6 +82,15 @@ function createMockKitchenOrderRepo(
     async findKitchenOrderById(orderId: string) {
       return store.get(orderId) ?? null;
     },
+    async getOrderById(orderId: string) {
+      return store.get(orderId) ?? null;
+    },
+    async getOrderByPaymentReference(reference: string) {
+      return (
+        [...store.values()].find((o) => o.stripe_session_id === reference) ??
+        null
+      );
+    },
     async updateOrderStatusRecord(orderId, patch) {
       const existing = store.get(orderId);
       if (!existing) {
@@ -99,6 +108,24 @@ function createMockKitchenOrderRepo(
       store.set(orderId, updated);
       return updated;
     },
+    async attachPaymentReference() {},
+    async markOrderPaid(orderId: string) {
+      const existing = store.get(orderId);
+      if (!existing) {
+        throw new Error("Not found");
+      }
+      const updated: KitchenOrder = {
+        ...existing,
+        payment_status: "PAID",
+        status: "NEW",
+      };
+      store.set(orderId, updated);
+      return updated;
+    },
+    async hasProcessedEvent() {
+      return false;
+    },
+    async recordProcessedEvent() {},
   };
 }
 

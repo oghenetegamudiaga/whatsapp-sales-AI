@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { listKitchenOrders } from "@/lib/services/orderService";
 import { getSimulatorRuntime } from "@/lib/simulator/runtime";
+import { requireStaffSession } from "@/lib/utils/staffAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -15,6 +16,10 @@ const KitchenStatusQuerySchema = z.enum([
 ]);
 
 export async function GET(request: NextRequest) {
+  if (!requireStaffSession(request).authorized) {
+    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  }
+
   const rawStatus = request.nextUrl.searchParams.get("status");
   let statusFilter: z.infer<typeof KitchenStatusQuerySchema> | undefined;
 

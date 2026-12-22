@@ -44,9 +44,20 @@ const serverEnvSchema = z.object({
   // AI Provider
   GEMINI_API_KEY: optionalNonEmptyString,
 
+  // Payments (Paystack)
+  PAYSTACK_SECRET_KEY: optionalNonEmptyString,
+  PAYSTACK_CURRENCY: z.preprocess(
+    emptyToUndefined,
+    z.string().trim().min(3).max(3).default("NGN")
+  ),
+
   // Payments (Stripe)
   STRIPE_SECRET_KEY: optionalNonEmptyString,
   STRIPE_WEBHOOK_SECRET: optionalNonEmptyString,
+
+  // Staff Auth
+  STAFF_ADMIN_PASSWORD: optionalNonEmptyString,
+  STAFF_SESSION_SECRET: optionalNonEmptyString,
 });
 
 export type ServerEnv = z.infer<typeof serverEnvSchema>;
@@ -57,6 +68,7 @@ export interface IntegrationStatus {
   ai: boolean;
   whatsapp: boolean;
   stripe: boolean;
+  paystack: boolean;
 }
 
 export function getServerEnv(): ServerEnv {
@@ -72,8 +84,12 @@ export function getServerEnv(): ServerEnv {
     WHATSAPP_VERIFY_TOKEN: process.env.WHATSAPP_VERIFY_TOKEN,
     WHATSAPP_APP_SECRET: process.env.WHATSAPP_APP_SECRET,
     GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    PAYSTACK_SECRET_KEY: process.env.PAYSTACK_SECRET_KEY,
+    PAYSTACK_CURRENCY: process.env.PAYSTACK_CURRENCY,
     STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY,
     STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET,
+    STAFF_ADMIN_PASSWORD: process.env.STAFF_ADMIN_PASSWORD,
+    STAFF_SESSION_SECRET: process.env.STAFF_SESSION_SECRET,
   });
 
   if (!parsed.success) {
@@ -120,5 +136,11 @@ export function getIntegrationStatus(): IntegrationStatus {
         env.WHATSAPP_APP_SECRET
     ),
     stripe: Boolean(env.STRIPE_SECRET_KEY && env.STRIPE_WEBHOOK_SECRET),
+    paystack: Boolean(env.PAYSTACK_SECRET_KEY),
   };
+}
+
+export function isStaffAuthEnabled(): boolean {
+  assertServerContext();
+  return Boolean(getServerEnv().STAFF_ADMIN_PASSWORD);
 }

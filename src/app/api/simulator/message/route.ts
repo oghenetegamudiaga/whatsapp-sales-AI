@@ -149,6 +149,7 @@ export async function POST(request: NextRequest) {
       orderRepository: runtime.orderRepo,
       sessionStore: runtime.conversationStore,
       onFreeText: runtime.getFreeTextHandler(),
+      createPaymentLink: runtime.getPaymentLinkCreator(),
     });
 
     const latestConversation =
