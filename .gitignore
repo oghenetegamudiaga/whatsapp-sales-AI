@@ -8,6 +8,9 @@
 !.yarn/releases
 !.yarn/versions
 
+# Testing
+/coverage
+
 # Next.js
 /.next/
 /out/
